@@ -12,7 +12,7 @@ type Source = 'dev' | 'cloud';
  * Trigger poll-visa for all eligible bots that should be polled from this source.
  * Eligible = active/error bots whose pollEnvironments includes this source.
  */
-async function triggerEligibleBots(source: Source): Promise<void> {
+async function triggerActiveBots(source: Source): Promise<void> {
   // SELECT only columns needed for cron eligibility — omit casCacheJson, creds, etc.
   const activeBots = await withDbRetry(() => db.select({
     id: bots.id, status: bots.status,
@@ -108,7 +108,13 @@ async function triggerEligibleBots(source: Source): Promise<void> {
       });
     }
   }
+}
 
+/**
+ * Reintenta los bots en `login_required`. Va aparte de los activos a proposito: cuando vivia al
+ * final de esa funcion, un `return` temprano sin bots activos dejaba a estos sin reintento.
+ */
+async function retryStuckLogins(): Promise<void> {
   // Auto-retry bots stuck in login_required (transient network failures, e.g. RPi offline)
   const stuckBots = await db.select({
     id: bots.id,
@@ -147,6 +153,11 @@ async function triggerEligibleBots(source: Source): Promise<void> {
       }
     }
   }
+}
+
+async function triggerEligibleBots(source: Source): Promise<void> {
+  await triggerActiveBots(source);
+  await retryStuckLogins();
 }
 
 /**
