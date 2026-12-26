@@ -93,9 +93,9 @@ function isTcpBlockError(msg: string): boolean {
   return /fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|EPIPE/i.test(msg);
 }
 
-/** Detect server overload errors (502, 503, 504). Precursor to soft ban / TCP block. */
+/** Detect server overload (5xx) and rate limiting (429). Both are transient: back off, do not re-login. */
 function is5xxError(msg: string): boolean {
-  return /HTTP 5\d{2}/i.test(msg);
+  return /HTTP (5\d{2}|429)/i.test(msg);
 }
 
 export const pollVisaTask = task({
