@@ -467,6 +467,7 @@ const LOGIN_WEBSHARE_TRIES = 2;
 function classifyLoginError(e: unknown): string {
   if (!(e instanceof Error)) return `unknown:${String(e)}`;
   const msg = e.message ?? '';
+  if (msg.includes('HTTP 429')) return 'rate_limited';
   const cause = e.cause instanceof Error ? e.cause.message : String(e.cause ?? '');
   if (cause.includes('other side closed') || cause.includes('bytesRead: 0')) return 'embassy_tcp_block';
   if (cause.includes('ECONNREFUSED') || cause.includes('Request was cancelled') || msg.includes('Request was cancelled')) return 'proxy_unreachable';
@@ -490,7 +491,8 @@ async function loginViaEndpoints(creds: LoginCredentials, proxyUrl?: string): Pr
 }
 
 /**
- * Core login router — WEBSHARE first, direct fallback.
+ * Core login router — WEBSHARE first (only if WEBSHARE_ENABLED=true), direct fallback.
+ * Webshare is off since 2026-12-26, so today every login goes direct.
  *
  * Webshare login is validated working (8/8 across distinct IPs, 2026-06-09/10) — the earlier
  * "datacenter IPs blocked on sign_in" finding (2026-06-03) no longer reproduces. Webshare-first
@@ -507,7 +509,7 @@ async function loginRouted(creds: LoginCredentials): Promise<{ result: LoginResu
   // Webshare first. Pick healthy IPs via the circuit-breaker pool — NOT the raw URL list.
   // The raw list includes dead/circuit-broken IPs that fail with ECONNREFUSED
   // (proxy_unreachable); proxyPool.selectUrl() skips them, same as the polling path.
-  let wsErr: unknown;
+  let lastErr: unknown;
   try {
     const urls = await getEffectiveWebshareUrls();
     const seen = new Set<string>();
@@ -524,7 +526,7 @@ async function loginRouted(creds: LoginCredentials): Promise<{ result: LoginResu
         if (e instanceof InvalidCredentialsError || e instanceof AccountLockedError) throw e;
         attempts.push(`ws:${sel.ip}[${classifyLoginError(e)}]`);
         console.warn(`[login] ✗ ws:${sel.ip}: ${e instanceof Error ? e.message : e}`);
-        wsErr = e;
+        lastErr = e;
       }
     }
   } catch (apiErr) {
@@ -541,12 +543,13 @@ async function loginRouted(creds: LoginCredentials): Promise<{ result: LoginResu
   } catch (e) {
     if (e instanceof InvalidCredentialsError || e instanceof AccountLockedError) throw e;
     attempts.push(`direct[${classifyLoginError(e)}]`);
+    lastErr = e;
   }
 
   const chain = attempts.join(' → ');
   console.warn(`[login] All login attempts failed: ${chain}`);
   const err = new Error(chain);
-  err.cause = wsErr instanceof Error ? wsErr.cause : undefined;
+  err.cause = lastErr instanceof Error ? (lastErr.cause ?? lastErr) : undefined;
   throw err;
 }
 

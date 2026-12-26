@@ -83,10 +83,21 @@ function writeWebshareFileCache(urls: string[], loadedAt: number): void {
   }
 }
 
-/** Returns the effective webshare URL list.
+/**
+ * Webshare esta APAGADO desde el 2026-12-26: la cuenta quedo suspendida (`account_suspended`)
+ * y ya no se paga. Todo el trafico sale directo. Se lee en cada llamada para que un proxy
+ * nuevo del mismo tipo se pueda prender con `WEBSHARE_ENABLED=true`, sin tocar codigo.
+ */
+export function isWebshareEnabled(): boolean {
+  return process.env.WEBSHARE_ENABLED === 'true';
+}
+
+/** Returns the effective webshare URL list. Empty when webshare is disabled.
  *  Cached to a file (survives process forks) with a 12h TTL.
  *  On API error: uses stale cache (fail-open). */
 export async function getEffectiveWebshareUrls(): Promise<string[]> {
+  if (!isWebshareEnabled()) return [];
+
   // Warm in-memory cache from file on fresh process start
   if (!dynamicWebshareUrls) {
     const cached = readWebshareFileCache();
@@ -745,7 +756,10 @@ export async function proxyFetch(
 ): Promise<{ response: Response; meta: ProxyFetchMeta }> {
   const meta: ProxyFetchMeta = { proxyAttemptIp: null, fallbackReason: null, websharePoolSize: 0, errorSource: null, tcpSubcategory: null, poolExhausted: false, socketBytesRead: null };
 
-  switch (provider) {
+  // Un bot viejo puede seguir con `webshare` en la base, o con `proxyUrls` propias.
+  const effectiveProvider: ProxyProvider = provider === 'webshare' && !isWebshareEnabled() ? 'direct' : provider;
+
+  switch (effectiveProvider) {
     case 'direct': {
       try {
         return {

@@ -83,7 +83,7 @@ export async function createBotFromAttempt(
       ownerEmail: agency.contactEmail,
       // Client WhatsApp (D6), fallback to the agency number.
       notificationPhone: attempt.notificationPhone ?? agency.contactPhone ?? null,
-      proxyProvider: 'webshare',
+      proxyProvider: 'direct',
       agencyId: agency.id,
       clientType: 'b2b',
       testMode: agency.testMode,

@@ -40,7 +40,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE = /^\d{2}:\d{2}$/;
 const DIGITS_RE = /^\d+$/;
-const VALID_PROXY_PROVIDERS = ['direct', 'brightdata', 'webshare'];
+const VALID_PROXY_PROVIDERS = ['direct', 'brightdata'];
 
 function validateExclusions(body: Record<string, unknown>): string | null {
   if (body.excludedDateRanges !== undefined) {
@@ -753,7 +753,7 @@ botsRouter.post('/', clerkAuth({ required: false }), async (c) => {
       linkToken: link_token ?? null,
       waBsuid: wa_bsuid ?? null,
       waUsername: wa_username ?? null,
-      proxyProvider: 'webshare',
+      proxyProvider: 'direct',
       clerkUserId: c.get('clerkUser')?.clerkUserId || clerkUserId || null,
       agencyId: agency?.id ?? null,
       clientType: agency?.id ? 'b2b' : 'b2c',   // agency client vs direct user
