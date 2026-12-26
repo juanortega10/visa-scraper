@@ -322,8 +322,9 @@ export class VisaClient {
   }
 
   private assertOk(resp: Response, label: string): void {
-    // 5xx = server error (transient, retryable)
-    if (resp.status >= 500) {
+    // 5xx = server error, 429 = el portal limita. Los dos son transitorios. Un 429 NO es sesion
+    // vencida: tratarlo asi disparaba un login nuevo por cada consulta rechazada.
+    if (resp.status >= 500 || resp.status === 429) {
       throw new Error(`${label} failed: HTTP ${resp.status}`);
     }
     // Anything other than 200 = session expired (302, 401, 403, etc.)

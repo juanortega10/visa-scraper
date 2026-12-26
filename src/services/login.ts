@@ -3,6 +3,7 @@ import { USER_AGENT, BROWSER_HEADERS, getBaseUrl, getLocaleTexts } from '../util
 import type { VisaSession } from './visa-client.js';
 import { logAuth } from '../utils/auth-logger.js';
 import { getEffectiveWebshareUrls, proxyPool } from './proxy-fetch.js';
+import { anotarLimiteDeLogin, anotarLoginCorrecto, esperaDeLoginMs } from './login-gate.js';
 import {
   extractScheduleId,
   extractApplicantIdsFromGroups,
@@ -39,6 +40,14 @@ export class InvalidCredentialsError extends Error {
   constructor(message = 'Invalid email or password') {
     super(message);
     this.name = 'InvalidCredentialsError';
+  }
+}
+
+/** El portal limita los logins de este equipo (HTTP 429). `esperaMs` dice cuanto falta para reintentar. */
+export class LoginRateLimitedError extends Error {
+  constructor(public readonly esperaMs: number, cause?: unknown) {
+    super(`rate_limited: proximo login en ${Math.ceil(esperaMs / 60_000)} min`, cause === undefined ? undefined : { cause });
+    this.name = 'LoginRateLimitedError';
   }
 }
 
@@ -165,6 +174,7 @@ export async function pureFetchLogin(
   });
 
   const postBody = await postResp.text();
+  if (postResp.status === 429) throw new Error('POST sign_in failed: HTTP 429');
 
   // Check for explicit account lock message first (language-independent regex)
   const lockMatch = postBody.match(/account is locked until ([^<.]+)/i);
@@ -484,6 +494,8 @@ async function loginViaEndpoints(creds: LoginCredentials, proxyUrl?: string): Pr
       return await pureFetchLogin(creds, { visaType: 'iv', proxyUrl });
     } catch (e) {
       if (e instanceof InvalidCredentialsError || e instanceof AccountLockedError) throw e;
+      // El limite es por IP y huella: probar NIV enseguida solo suma otra peticion rechazada.
+      if (classifyLoginError(e) === 'rate_limited') throw e;
       console.warn(`[login] IV failed${proxyUrl ? ' (proxy)' : ''}: ${e instanceof Error ? e.message : e}`);
     }
   }
@@ -504,6 +516,8 @@ async function loginViaEndpoints(creds: LoginCredentials, proxyUrl?: string): Pr
  * Returns { result, via } with a compact attempt chain for logging.
  */
 async function loginRouted(creds: LoginCredentials): Promise<{ result: LoginResult; via: string }> {
+  const espera = esperaDeLoginMs();
+  if (espera > 0) throw new LoginRateLimitedError(espera);
   const attempts: string[] = [];
 
   // Webshare first. Pick healthy IPs via the circuit-breaker pool — NOT the raw URL list.
@@ -538,12 +552,18 @@ async function loginRouted(creds: LoginCredentials): Promise<{ result: LoginResu
   try {
     const result = await loginViaEndpoints(creds, undefined);
     attempts.push('direct[ok]');
+    anotarLoginCorrecto();
     console.log(`[login] ✓ direct hasTokens=${result.hasTokens}`);
     return { result, via: attempts.join(' → ') };
   } catch (e) {
     if (e instanceof InvalidCredentialsError || e instanceof AccountLockedError) throw e;
     attempts.push(`direct[${classifyLoginError(e)}]`);
     lastErr = e;
+    if (classifyLoginError(e) === 'rate_limited') {
+      const ms = anotarLimiteDeLogin();
+      console.warn(`[login] HTTP 429: este equipo no intenta otro login en ${Math.round(ms / 60_000)} min`);
+      throw new LoginRateLimitedError(ms, e);
+    }
   }
 
   const chain = attempts.join(' → ');

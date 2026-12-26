@@ -1,6 +1,7 @@
 import { schedules, logger, runs } from '@trigger.dev/sdk/v3';
 import { db, withDbRetry } from '../db/client.js';
 import { bots } from '../db/schema.js';
+import { esperaDeLoginMs } from '../services/login-gate.js';
 import { eq, inArray, and, lte } from 'drizzle-orm';
 import { calculatePriority } from '../services/scheduling.js';
 import { visaPollingPerBotQueue } from './queues.js';
@@ -119,7 +120,11 @@ async function triggerEligibleBots(source: Source): Promise<void> {
       lte(bots.updatedAt, new Date(Date.now() - 5 * 60_000)),
     ));
 
-  if (stuckBots.length > 0) {
+  // La compuerta es del equipo donde corre el login. Este cron corre en el mismo (RPi).
+  const esperaLogin = esperaDeLoginMs();
+  if (stuckBots.length > 0 && esperaLogin > 0) {
+    logger.warn('poll-cron: login-retry en pausa por HTTP 429', { bots: stuckBots.map((b) => b.id), esperaMin: Math.ceil(esperaLogin / 60_000) });
+  } else if (stuckBots.length > 0) {
     const { loginVisaTask } = await import('./login-visa.js');
     for (const bot of stuckBots) {
       const envs = (bot.pollEnvironments as string[] | null) ?? ['dev'];

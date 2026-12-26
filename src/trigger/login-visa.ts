@@ -5,7 +5,7 @@ import { bots, sessions } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 import { decrypt, encrypt } from '../services/encryption.js';
 import { logAuth } from '../utils/auth-logger.js';
-import { loginWithFallback, InvalidCredentialsError, AccountLockedError } from '../services/login.js';
+import { loginWithFallback, InvalidCredentialsError, AccountLockedError, LoginRateLimitedError } from '../services/login.js';
 import { notifyUserTask } from './notify-user.js';
 import { getPollingDelay, getEffectiveInterval } from '../services/scheduling.js';
 import { visaPollingPerBotQueue } from './queues.js';
@@ -193,6 +193,14 @@ export const loginVisaTask = task({
           data: { message: lockMsg, lockedUntil: e.lockedUntil?.toISOString() },
         }, { tags: [`bot:${botId}`] });
         return { success: false, action: 'account_locked' };
+      }
+
+      if (e instanceof LoginRateLimitedError) {
+        // No es culpa de la cuenta: queda en login_required y poll-cron reintenta al abrir la compuerta.
+        logger.warn('Login en pausa por HTTP 429', { botId, esperaMin: Math.ceil(e.esperaMs / 60_000) });
+        logAuth({ email, action: 'login_visa', locale: creds.locale, result: 'error', errorMessage: errMsg, botId });
+        await db.update(bots).set({ status: 'login_required', updatedAt: new Date() }).where(eq(bots.id, botId));
+        return { success: false, action: 'rate_limited', error: errMsg };
       }
 
       logger.error('Login failed', { botId, error: errMsg });
