@@ -45,6 +45,19 @@ export const TECHO_HORAS_MS = 10_000;
 /** Techo del GET de dias. Mas suelto: perder este tick cuesta un ciclo, no un cupo. */
 export const TECHO_DIAS_MS = 10_000;
 
+/**
+ * Esperas tras un 429 en el camino critico, en milisegundos.
+ *
+ * El portal rechaza la segunda de dos peticiones simultaneas de la misma cuenta. Medido el
+ * 2026-12-28 en el bot 335: 10 de 10 pares en paralelo con un 429, 0 de 10 pares en serie.
+ * El camino critico lanza peticiones en paralelo (tokens con horas, un CAS por hora). Antes ese
+ * 429 terminaba en otro login: unos 2 s perdidos con el cupo a la vista.
+ *
+ * Solo aplica al perfil 'carrera'. En las consultas de rutina un 429 sube de inmediato y manda
+ * la espera larga del llamador.
+ */
+const ESPERAS_429_CARRERA_MS = [120, 250, 500];
+
 export class SessionExpiredError extends Error {
   constructor(detail?: string) {
     super(`Session expired${detail ? ` (${detail})` : ''}`);
@@ -300,11 +313,23 @@ export class VisaClient {
     for (let attempt = 0; ; attempt++) {
       // El techo se arma DENTRO del bucle: un `AbortSignal.timeout` ya vencido
       // aborta el reintento antes de que salga.
-      const resp = await this.doFetch(url, conTecho(options, techoMs));
+      const pedir = () => this.doFetch(url, conTecho(options, techoMs));
+      const resp = perfil === 'carrera' ? await this.reintentar429(pedir) : await pedir();
       if (resp.status < 500 || attempt >= RETRIES) return resp;
       // Se consume el cuerpo para liberar la conexion
       await resp.text().catch(() => {});
       await new Promise((r) => setTimeout(r, BACKOFF[attempt]!));
+    }
+  }
+
+  /** Repite una peticion que recibio 429 por salir a la vez que otra. Nunca se usa con un POST. */
+  private async reintentar429(pedir: () => Promise<Response>): Promise<Response> {
+    for (let intento = 0; ; intento++) {
+      const resp = await pedir();
+      const espera = ESPERAS_429_CARRERA_MS[intento];
+      if (resp.status !== 429 || espera === undefined) return resp;
+      await resp.text().catch(() => {});
+      await new Promise((r) => setTimeout(r, espera + Math.random() * 60));
     }
   }
 
@@ -393,7 +418,7 @@ export class VisaClient {
     // alternativa. Con techo, el peor caso es 2 x TECHO_CARRERA_MS.
     let resp: Response;
     try {
-      resp = await this.doDirectFetch(url, conTecho(opciones, TECHO_CARRERA_MS));
+      resp = await this.reintentar429(() => this.doDirectFetch(url, conTecho(opciones, TECHO_CARRERA_MS)));
     } catch (err) {
       if (!puedeCaerAlProxy) throw err;
       const { response, meta } = await proxyFetch(url, conTecho(opciones, TECHO_CARRERA_MS), this.config.proxyProvider, this.config.proxyUrls, this.stickyKey);

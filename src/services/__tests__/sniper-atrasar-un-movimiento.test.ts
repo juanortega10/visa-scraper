@@ -148,13 +148,13 @@ const dia = (date: string): DaySlot => ({ date, business_day: true });
 describe('sniper que ATRASA la cita con un solo movimiento', () => {
   beforeEach(() => { vi.clearAllMocks(); vi.useFakeTimers(); vi.setSystemTime(NOW); setupDbMocks(); });
 
-  async function probar(fechas: string[], despues: string) {
+  async function probar(fechas: string[], despues: string, extra: Partial<RescheduleBot> = {}) {
     const days = fechas.map(dia);
     const client = makeClient({
       getConsularDays: vi.fn().mockResolvedValue(days), getCasDays: casDaysFor(CAS_REAL),
       getCurrentAppointment: vi.fn().mockResolvedValue({ consularDate: despues, consularTime: '09:15', casDate: null, casTime: null }),
     });
-    return { client, r: await run({ bot: { ...makeBot(ACTUAL), currentCasDate: '2027-01-06' }, client, days }) };
+    return { client, r: await run({ bot: { ...makeBot(ACTUAL), currentCasDate: '2027-01-06', ...extra }, client, days }) };
   }
 
   it('toma una fecha posterior con el CAS dentro de la ventana, y envia un solo POST', async () => {
@@ -173,6 +173,28 @@ describe('sniper que ATRASA la cita con un solo movimiento', () => {
     const { client, r } = await probar([f], ACTUAL);
     expect(client.reschedule).not.toHaveBeenCalled();
     expect(r.success).toBe(false);
+  });
+
+  describe('con casDateAfter: el CAS puede quedar antes de la ventana consular', () => {
+    const CAS_ANTES = { targetDateAfter: '2027-01-14', casDateAfter: '2027-01-04' };
+
+    it('toma el 14 de enero con el primer CAS permitido, y envia un solo POST', async () => {
+      const { client, r } = await probar(['2027-01-14'], '2027-01-14', CAS_ANTES);
+      expect(r.success).toBe(true);
+      expect(client.reschedule).toHaveBeenCalledTimes(1);
+      expect(client.reschedule).toHaveBeenCalledWith('2027-01-14', '09:15', '2027-01-04', '07:45');
+    });
+
+    it.each([['2027-01-08'], ['2027-01-13'], ['2027-01-28']])('la consular %s sigue fuera de la ventana', async (f) => {
+      const { client } = await probar([f], ACTUAL, CAS_ANTES);
+      expect(client.reschedule).not.toHaveBeenCalled();
+    });
+
+    it('no toma un CAS anterior a casDateAfter', async () => {
+      const { client, r } = await probar(['2027-01-14'], ACTUAL, { ...CAS_ANTES, casDateAfter: '2027-01-09' });
+      expect(client.reschedule).not.toHaveBeenCalled();
+      expect(r.success).toBe(false);
+    });
   });
 
   it('no toma el 14 de enero si todo el CAS queda antes de la ventana', async () => {

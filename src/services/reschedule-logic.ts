@@ -19,6 +19,8 @@ export interface RescheduleBot {
   ascFacilityId: string;
   targetDateBefore?: string | null;
   targetDateAfter?: string | null;
+  /** Primer dia aceptado para el CAS (inclusivo). Sin valor, el CAS usa `targetDateAfter`, igual que la consular. */
+  casDateAfter?: string | null;
   sniperMode?: boolean | null;
   maxCasGapDays?: number | null;
   skipCas?: boolean;
@@ -269,9 +271,10 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
   // the bot only improves, it never trades an in-window date for a later in-window one.
   const sniperFreeMove = sniperMode && !inSniperWindow(bot.currentConsularDate);
 
-  /** Date bounds that apply to the CAS date too, not only to the consular date. */
+  /** Date bounds of the CAS date. Same window as the consular date, unless the caller sets `casDateAfter`. */
+  const casDateAfter = bot.casDateAfter ?? bot.targetDateAfter;
   const casDateWithinBounds = (d: string): boolean =>
-    (!bot.targetDateAfter || d >= bot.targetDateAfter)
+    (!casDateAfter || d >= casDateAfter)
     && (!bot.targetDateBefore || d < bot.targetDateBefore);
 
 
@@ -1024,10 +1027,11 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
       let postAttempted = false;
       for (const { time: consularTime, casDays } of casResults) {
         // The CAS date obeys the SAME bounds as the consular date (exclusions, minDate and the
-        // [targetDateAfter, targetDateBefore) window). If no CAS day fits inside the bounds, this
+        // [targetDateAfter, targetDateBefore) window). Only the lower bound can differ, when the
+        // caller sets `casDateAfter`. If no CAS day fits inside the bounds, this
         // consular time fails with 'no_cas_days' and the loop moves on — the bot never books a
         // CAS outside the owner's limits just to reach an in-bounds consular date.
-        const filteredCasDays = filterDates(casDays, dateExclusions, bot.targetDateBefore, minDate, bot.targetDateAfter, bot.excludedWeekdays);
+        const filteredCasDays = filterDates(casDays, dateExclusions, bot.targetDateBefore, minDate, casDateAfter, bot.excludedWeekdays);
         logger.info('CAS days', { botId, consularTime, total: casDays.length, afterFilter: filteredCasDays.length, first: filteredCasDays[0]?.date });
         if (filteredCasDays.length === 0) {
           // `failStep` y `timesSeen` van aqui igual que en las otras ramas. Sin ellos
