@@ -5,9 +5,11 @@
  * (`maxReschedules`) y verificacion contra el portal. El bot debe quedar en `paused`, para que
  * ningun worker lo tome al mismo tiempo.
  *
- * Uso: npx tsx --env-file=.env scripts/sniper-local.ts <botId> [--commit] [--hasta YYYY-MM-DD] [--minutos N] [--cas-desde YYYY-MM-DD]
+ * Uso: npx tsx --env-file=.env scripts/sniper-local.ts <botId> [--commit] [--hasta YYYY-MM-DD] [--minutos N] [--cas-desde YYYY-MM-DD] [--max-dias-cas N]
  *   Sin --commit solo mira. `--hasta` es el primer dia en que ya NO corre (hora Bogota).
  *   `--cas-desde` permite un CAS anterior a la ventana consular. Sin el, la ventana vale para las dos citas.
+ *   `--max-dias-cas` busca un CAS a N dias o menos de la consular, el mas cercano que haya. Con el, la cita
+ *   actual puede estar ya en la ventana: se cambia por otra de la ventana si sus dos citas quedan mas cerca.
  *
  * Salidas: 0 movio la cita · 2 el portal bloquea · 3 fin del plazo · 4 la cita no coincide con la base · 1 configuracion
  */
@@ -27,6 +29,8 @@ const commit = process.argv.includes('--commit');
 const hasta = opt('--hasta');
 const casDesde = opt('--cas-desde');
 if (process.argv.includes('--cas-desde') && !/^\d{4}-\d{2}-\d{2}$/.test(casDesde ?? '')) { console.error('--cas-desde necesita YYYY-MM-DD'); process.exit(1); }
+const maxDiasCas = opt('--max-dias-cas') ? Number(opt('--max-dias-cas')) : null;
+if (process.argv.includes('--max-dias-cas') && !(Number.isInteger(maxDiasCas) && maxDiasCas! >= 3)) { console.error('--max-dias-cas necesita un entero de 3 o mas'); process.exit(1); }
 const finMs = opt('--minutos') ? Date.now() + Number(opt('--minutos')) * 60_000 : Infinity;
 
 const RELOGIN_MS = 40 * 60_000;
@@ -57,11 +61,17 @@ const casMinimo = () => {
 };
 if (bot.status !== 'paused') salir(1, `el bot esta '${bot.status}'; debe estar en paused para no correr dos veces`);
 if (!isSniperActive(bot.sniperMode, bot.targetDateAfter, bot.targetDateBefore)) salir(1, 'falta sniperMode o la ventana');
-if (isWithinWindow(bot.currentConsularDate, bot.targetDateAfter, bot.targetDateBefore)) salir(1, 'la cita actual ya esta en la ventana');
+const separacion = (consular: string | null | undefined, cas: string | null | undefined) =>
+  consular && cas ? (Date.parse(consular) - Date.parse(cas)) / 864e5 : null;
+const diasActuales = separacion(bot.currentConsularDate, bot.currentCasDate);
+if (isWithinWindow(bot.currentConsularDate, bot.targetDateAfter, bot.targetDateBefore)
+  && (maxDiasCas === null || (diasActuales !== null && diasActuales <= maxDiasCas))) salir(1, 'la cita actual ya cumple lo que se busca');
 if (bot.maxReschedules == null) salir(1, 'falta maxReschedules: este proceso exige un tope');
 if (bot.rescheduleCount >= bot.maxReschedules!) salir(1, `sin cupo: ${bot.rescheduleCount}/${bot.maxReschedules}`);
 
 const original = { consular: bot.currentConsularDate, cas: bot.currentCasDate };
+/** La cita cambio si cambio cualquiera de las dos fechas. Con `--max-dias-cas` la consular puede quedar el mismo dia. */
+const cambio = (a: { consularDate: string; casDate: string | null }) => a.consularDate !== original.consular || (!!a.casDate && a.casDate !== original.cas);
 const intervaloMs = getEffectiveInterval(bot.locale, bot.pollIntervalSeconds, bot.targetPollsPerMin) * 1000;
 const cred = {
   email: decrypt(bot.visaEmail), password: decrypt(bot.visaPassword),
@@ -72,7 +82,7 @@ const dateExclusions = (await db.select().from(excludedDates).where(eq(excludedD
 const timeExclusions = (await db.select().from(excludedTimes).where(eq(excludedTimes.botId, botId)))
   .map((t) => ({ date: t.date, timeStart: t.timeStart, timeEnd: t.timeEnd }));
 
-log(`bot ${botId} | ${commit ? 'COMMIT: puede mover la cita' : 'solo mira'} | cada ${intervaloMs / 1000}s | ventana [${bot.targetDateAfter}, ${bot.targetDateBefore}) | CAS desde ${casMinimo()} | cita ${original.consular} CAS ${original.cas} | cupo ${bot.rescheduleCount}/${bot.maxReschedules}${hasta ? ` | para el ${hasta}` : ''}`);
+log(`bot ${botId} | ${commit ? 'COMMIT: puede mover la cita' : 'solo mira'} | cada ${intervaloMs / 1000}s | ventana [${bot.targetDateAfter}, ${bot.targetDateBefore}) | CAS desde ${casMinimo()}${maxDiasCas ? `, a ${maxDiasCas} dias o menos` : ''} | cita ${original.consular} CAS ${original.cas} | cupo ${bot.rescheduleCount}/${bot.maxReschedules}${hasta ? ` | para el ${hasta}` : ''}`);
 
 let client: VisaClient | null = null;
 let loginMs = 0, bloqueos = 0, errores = 0, consultas = 0, ultimoLogMs = 0;
@@ -94,13 +104,13 @@ let posts = 0;
 function protegerPost(c: VisaClient) {
   const enviar = c.reschedule.bind(c);
   c.reschedule = async (consular, hora, cas, casHora) => {
-    const dias = cas ? (Date.parse(consular) - Date.parse(cas)) / 864e5 : null;
+    const dias = separacion(consular, cas);
     const ok = isWithinWindow(consular, bot.targetDateAfter, bot.targetDateBefore)
-      && (bot.skipCas || (isWithinWindow(cas, casMinimo(), bot.targetDateBefore) && dias !== null && dias >= MIN_DIAS_CAS));
+      && (bot.skipCas || (isWithinWindow(cas, casMinimo(), bot.targetDateBefore) && dias !== null && dias >= MIN_DIAS_CAS && (maxDiasCas === null || dias <= maxDiasCas)));
     if (!ok) { log(`POST rechazado por la barrera: consular ${consular} CAS ${cas}`); return false; }
     if (posts > 0) {
       const a = await citaEnPortal(c);
-      if (a.consularDate !== original.consular) salir(0, `CITA MOVIDA por un POST anterior: consular ${a.consularDate} ${a.consularTime} | CAS ${a.casDate} ${a.casTime}`);
+      if (cambio(a)) salir(0, `CITA MOVIDA por un POST anterior: consular ${a.consularDate} ${a.consularTime} | CAS ${a.casDate} ${a.casTime}`);
     }
     posts++;
     log(`POST ${posts}: consular ${consular} ${hora} | CAS ${cas} ${casHora}`);
@@ -118,7 +128,7 @@ async function entrar(): Promise<VisaClient> {
   await c.refreshTokens();
   protegerPost(c);
   const a = await citaEnPortal(c);
-  if (a.consularDate !== original.consular) salir(4, `el portal muestra consular ${a.consularDate} CAS ${a.casDate}, la base dice ${original.consular}`);
+  if (cambio(a)) salir(4, `el portal muestra consular ${a.consularDate} CAS ${a.casDate}, la base dice ${original.consular} CAS ${original.cas}`);
   log(`login ok | consular ${a.consularDate} ${a.consularTime} | CAS ${a.casDate} ${a.casTime}`);
   loginMs = Date.now();
   return c;
@@ -150,7 +160,10 @@ while (Date.now() < finMs) {
       if (bot.rescheduleCount >= bot.maxReschedules!) salir(4, `el cupo ya se uso: ${bot.rescheduleCount}/${bot.maxReschedules}`);
       const pending: Promise<unknown>[] = [];
       const r = await executeReschedule({
-        client, botId, bot: { ...bot, casDateAfter: casMinimo() }, dateExclusions, timeExclusions,
+        client, botId, bot: {
+          ...bot, casDateAfter: casMinimo(),
+          ...(maxDiasCas ? { maxCasGapDays: maxDiasCas, minCasGapDays: MIN_DIAS_CAS, casNearest: true, sniperMoveInWindow: true } : {}),
+        }, dateExclusions, timeExclusions,
         preFetchedDays: dias.filter((d) => candidatas.includes(d.date)),
         casCacheJson: null, dryRun: false, pending, loginCredentials: { ...cred, botId },
         maxReschedules: bot.maxReschedules, portalRemaining: bot.portalRemainingReschedules, runId: `mac-${botId}-${consultas}`,
@@ -165,7 +178,7 @@ while (Date.now() < finMs) {
       if (huboPost) {
         const a = await citaEnPortal(client);
         const texto = `consular ${a.consularDate} ${a.consularTime} | CAS ${a.casDate} ${a.casTime}`;
-        if (a.consularDate !== original.consular) salir(0, `CITA MOVIDA: ${texto}`);
+        if (cambio(a)) salir(0, `CITA MOVIDA: ${texto}`);
         if (r.success) salir(4, `la base dice exito, pero el portal sigue en ${texto}`);
         log('la cita no cambio:', texto);
       }

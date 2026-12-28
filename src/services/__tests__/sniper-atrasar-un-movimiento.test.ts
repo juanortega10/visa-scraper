@@ -197,6 +197,67 @@ describe('sniper que ATRASA la cita con un solo movimiento', () => {
     });
   });
 
+  describe('con la cita ya en la ventana: buscar un CAS a 5 dias o menos', () => {
+    // Ofertas del portal el 2026-12-28 para la consular de cada dia.
+    const CAS_28_DIC = {
+      '2027-01-14': ['2027-01-02', '2027-01-04', '2027-01-05', '2027-01-06', '2027-01-07'],
+      '2027-01-19': ['2027-01-07', '2027-01-12', '2027-01-13', '2027-01-14', '2027-01-15'],
+      '2027-01-22': ['2027-01-12', '2027-01-13', '2027-01-14', '2027-01-15', '2027-01-16'],
+      '2027-01-27': ['2027-01-15', '2027-01-16', '2027-01-19', '2027-01-20', '2027-01-21', '2027-01-22'],
+    };
+    const CERCA: Partial<RescheduleBot> = {
+      currentConsularDate: '2027-01-14', currentCasDate: '2027-01-04', targetDateAfter: '2027-01-14', casDateAfter: '2027-01-04',
+      maxCasGapDays: 5, minCasGapDays: 3, casNearest: true, sniperMoveInWindow: true,
+    };
+    async function cerca(fecha: string, extra: Partial<RescheduleBot> = {}, cliente: Record<string, any> = {}) {
+      mockDbSelect.mockReturnValue(chain([{ currentConsularDate: '2027-01-14' }]));
+      const client = makeClient({
+        getConsularDays: vi.fn().mockResolvedValue([dia(fecha)]), getCasDays: casDaysFor(CAS_28_DIC),
+        getCurrentAppointment: vi.fn().mockResolvedValue({ consularDate: fecha, consularTime: '09:15', casDate: null, casTime: null }), ...cliente,
+      });
+      return { client, r: await run({ bot: { ...makeBot('2027-01-14'), ...CERCA, ...extra }, client, days: [dia(fecha)] }) };
+    }
+
+    it.each([['2027-01-19', '2027-01-15'], ['2027-01-27', '2027-01-22']])('para el %s toma el CAS mas cercano, %s, con un solo POST', async (consular, cas) => {
+      const { client, r } = await cerca(consular);
+      expect(r.success).toBe(true);
+      expect(client.reschedule).toHaveBeenCalledTimes(1);
+      expect(client.reschedule).toHaveBeenCalledWith(consular, '09:15', cas, '07:45');
+    });
+
+    it.each([['2027-01-14'], ['2027-01-22']])('no toma el %s: su CAS mas cercano queda a mas de 5 dias', async (consular) => {
+      const { client, r } = await cerca(consular);
+      expect(client.reschedule).not.toHaveBeenCalled();
+      expect(r.success).toBe(false);
+    });
+
+    it('si el dia mas cercano no tiene horas, toma el anterior', async () => {
+      const getCasTimes = vi.fn().mockImplementation(async (d: string) => ({ available_times: d === '2027-01-15' ? [] : ['08:15'] }));
+      const { client } = await cerca('2027-01-19', {}, { getCasTimes });
+      expect(client.reschedule).toHaveBeenCalledWith('2027-01-19', '09:15', '2027-01-14', '08:15');
+    });
+
+    it('no toma un CAS a menos de 3 dias', async () => {
+      const { client } = await cerca('2027-01-19', {}, { getCasDays: casDaysFor({ '2027-01-19': ['2027-01-15', '2027-01-18'] }) });
+      expect(client.reschedule).toHaveBeenCalledWith('2027-01-19', '09:15', '2027-01-15', '07:45');
+    });
+
+    it('sin sniperMoveInWindow, una cita en la ventana no se cambia por otra posterior', async () => {
+      const { client } = await cerca('2027-01-19', { sniperMoveInWindow: false });
+      expect(client.reschedule).not.toHaveBeenCalled();
+    });
+
+    it.each([['2027-01-04', false], ['2027-01-09', true]])('misma consular: con CAS %s en el portal, el exito es %s', async (casPortal, exito) => {
+      const { client, r } = await cerca('2027-01-14', {}, {
+        getCasDays: casDaysFor({ '2027-01-14': ['2027-01-07', '2027-01-09'] }),
+        getCurrentAppointment: vi.fn().mockResolvedValue({ consularDate: '2027-01-14', consularTime: '09:15', casDate: casPortal, casTime: '07:45' }),
+      });
+      expect(client.reschedule).toHaveBeenCalledTimes(1);
+      expect(client.reschedule).toHaveBeenCalledWith('2027-01-14', '09:15', '2027-01-09', '07:45');
+      expect(r.success).toBe(exito);
+    });
+  });
+
   it('no toma el 14 de enero si todo el CAS queda antes de la ventana', async () => {
     const { client, r } = await probar(['2027-01-14'], ACTUAL);
     expect(client.reschedule).not.toHaveBeenCalled();

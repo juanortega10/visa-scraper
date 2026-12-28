@@ -23,6 +23,12 @@ export interface RescheduleBot {
   casDateAfter?: string | null;
   sniperMode?: boolean | null;
   maxCasGapDays?: number | null;
+  /** Dias minimos entre el CAS y la consular. Sin valor, 1. */
+  minCasGapDays?: number | null;
+  /** Toma el CAS mas cercano a la consular, y prueba el anterior si ese dia no tiene horas. Sin valor, toma el primero. */
+  casNearest?: boolean;
+  /** Permite cambiar una cita que YA esta en la ventana por otra fecha de la ventana, aunque sea posterior. */
+  sniperMoveInWindow?: boolean;
   skipCas?: boolean;
   speculativeTimeFallback?: boolean;
   /** Horas a adivinar para este bot, en orden. Vacio o null usa `SPECULATIVE_TIMES`. */
@@ -269,7 +275,8 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
   // The sniper override (take ANY in-window date, even a later one) applies ONLY while the current
   // appointment is still OUTSIDE the window. Once it is inside, the strictly-earlier rule returns:
   // the bot only improves, it never trades an in-window date for a later in-window one.
-  const sniperFreeMove = sniperMode && !inSniperWindow(bot.currentConsularDate);
+  // `sniperMoveInWindow` lifts that rule for callers that look for a closer CAS, not an earlier date.
+  const sniperFreeMove = sniperMode && (!!bot.sniperMoveInWindow || !inSniperWindow(bot.currentConsularDate));
 
   /** Date bounds of the CAS date. Same window as the consular date, unless the caller sets `casDateAfter`. */
   const casDateAfter = bot.casDateAfter ?? bot.targetDateAfter;
@@ -947,6 +954,7 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
       // CAS days: use cache if fresh, with temporal filter (CAS must be 1-8 days before consular)
       let casResults: { time: string; casDays: DaySlot[] }[];
       const CAS_WINDOW_DAYS = bot.maxCasGapDays ?? 8;
+      const CAS_MIN_DAYS = bot.minCasGapDays ?? 1;
       const consularMs = new Date(candidate.date).getTime();
       // Only use cache entries that were fetched for THIS consular date (or legacy entries without context)
       const cachedCasDays = [...casCache.values()]
@@ -957,7 +965,7 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
           if (e.date < minDate) return false;
           if (!casDateWithinBounds(e.date)) return false;
           const daysBefore = (consularMs - new Date(e.date).getTime()) / 864e5;
-          return daysBefore >= 1 && daysBefore <= CAS_WINDOW_DAYS;
+          return daysBefore >= CAS_MIN_DAYS && daysBefore <= CAS_WINDOW_DAYS;
         })
         .sort((a, b) => (consularMs - new Date(a.date).getTime()) - (consularMs - new Date(b.date).getTime()))
         .map(e => ({ date: e.date, business_day: true as const }));
@@ -981,7 +989,7 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
             time,
             casDays: casDays.filter(d => {
               const daysBefore = (consularMs - new Date(d.date).getTime()) / 864e5;
-              return daysBefore >= 1 && daysBefore <= CAS_WINDOW_DAYS;
+              return daysBefore >= CAS_MIN_DAYS && daysBefore <= CAS_WINDOW_DAYS;
             }),
           }));
           logger.info('Parallel CAS days done', { botId, parallelMs: Date.now() - casParallelStart, timesCount: consularTimes.length, filteredByGap: CAS_WINDOW_DAYS });
@@ -996,7 +1004,7 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
               if (e.date < minDate) return false;
               if (!casDateWithinBounds(e.date)) return false;
               const daysBefore = (consularMs - new Date(e.date).getTime()) / 864e5;
-              return daysBefore >= 1 && daysBefore <= CAS_WINDOW_DAYS;
+              return daysBefore >= CAS_MIN_DAYS && daysBefore <= CAS_WINDOW_DAYS;
             })
             .sort((a, b) => (consularMs - new Date(a.date).getTime()) - (consularMs - new Date(b.date).getTime()))
             .map(e => ({ date: e.date, business_day: true as const }));
@@ -1047,24 +1055,35 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
           bumpTracker(candidate.date, 'casNoDays');
           continue;
         }
-        const casDate = filteredCasDays[0]!.date;
-
-        // Check CAS cache before fetching
-        const cached = casCacheLookup(casCache, casDate, candidate.date);
-        let casTimes: string[];
-        if (cached) {
-          if (cached.slots === 0) {
+        const casOrden = bot.casNearest
+          ? [...filteredCasDays].sort((x, y) => y.date.localeCompare(x.date))
+          : filteredCasDays.slice(0, 1);
+        let casDate = '';
+        let casTimes: string[] = [];
+        let llenoEnCache = false;
+        for (const dia of casOrden) {
+          casDate = dia.date;
+          // Check CAS cache before fetching
+          const cached = casCacheLookup(casCache, casDate, candidate.date);
+          llenoEnCache = cached?.slots === 0;
+          if (llenoEnCache) {
             logger.info('CAS times SKIP (cache: FULL)', { botId, casDate, consularTime });
-            failedAttempts.push({ date: candidate.date, consularTime, casDate, failReason: 'no_cas_times_cached', durationMs: Date.now() - attemptStart });
             continue;
           }
-          casTimes = filterTimes(casDate, cached.times?.filter((t): t is string => !!t) ?? [], timeExclusions);
-          logger.info('CAS times FROM CACHE', { botId, casDate, slots: cached.slots, afterFilter: casTimes.length });
-        } else {
-          currentStep = 'get_cas_times';
-          const casTimesData = await client.getCasTimes(casDate, candidate.date, consularTime);
-          casTimes = filterTimes(casDate, casTimesData.available_times?.filter((t): t is string => !!t) ?? [], timeExclusions);
-          logger.info('CAS times', { botId, casDate, forConsular: `${candidate.date}@${consularTime}`, available: casTimesData.available_times?.length ?? 0, afterFilter: casTimes.length });
+          if (cached) {
+            casTimes = filterTimes(casDate, cached.times?.filter((t): t is string => !!t) ?? [], timeExclusions);
+            logger.info('CAS times FROM CACHE', { botId, casDate, slots: cached.slots, afterFilter: casTimes.length });
+          } else {
+            currentStep = 'get_cas_times';
+            const casTimesData = await client.getCasTimes(casDate, candidate.date, consularTime);
+            casTimes = filterTimes(casDate, casTimesData.available_times?.filter((t): t is string => !!t) ?? [], timeExclusions);
+            logger.info('CAS times', { botId, casDate, forConsular: `${candidate.date}@${consularTime}`, available: casTimesData.available_times?.length ?? 0, afterFilter: casTimes.length });
+          }
+          if (casTimes.length > 0) break;
+        }
+        if (casTimes.length === 0 && llenoEnCache) {
+          failedAttempts.push({ date: candidate.date, consularTime, casDate, failReason: 'no_cas_times_cached', durationMs: Date.now() - attemptStart });
+          continue;
         }
         if (casTimes.length === 0) {
           failedAttempts.push({ date: candidate.date, consularTime, casDate, failReason: 'no_cas_times', durationMs: Date.now() - attemptStart });
@@ -1123,7 +1142,9 @@ export async function executeReschedule(params: RescheduleParams): Promise<Resch
         let verified = true;
         try {
           const verifyAppt = await leerCitaVerificada(client);
-          if (verifyAppt.consularDate !== candidate.date) {
+          // Si la consular nueva es el MISMO dia que la anterior, la fecha consular no prueba nada: se mira el CAS.
+          const mismoDia = candidate.date === prevConsularDate;
+          if (verifyAppt.consularDate !== candidate.date || (mismoDia && verifyAppt.casDate !== casDate)) {
             logger.error('FALSE POSITIVE (CAS): POST succeeded but appointment unchanged', {
               botId, expected: candidate.date, actual: verifyAppt.consularDate,
               consularTime, casDate, casTime, prevDate: prevConsularDate,
